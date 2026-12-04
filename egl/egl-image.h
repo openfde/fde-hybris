@@ -85,6 +85,9 @@ class AndroidBufferImage : public Image {
   Display *dpy_ = {};
   std::shared_ptr<ANativeWindowBuffer> buffer_;
   std::vector<EGLAttrib> attribs_;
+  /* Producer crop width (picture's real width) for buffers whose allocation is
+   * wider than the image; 0 means "not provided, use the buffer width". */
+  int32_t crop_width_ = 0;
 };
 
 class GlBufferImage : public Image {

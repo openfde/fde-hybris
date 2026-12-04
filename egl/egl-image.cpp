@@ -12,7 +12,19 @@
 #include "egl-display.h"
 #include "egl-misc.h"
 
-namespace {}  // namespace
+namespace {
+
+/* Private attribute handed down by libgui's EGLConsumer (see
+ * EGL_YUV_CROP_WIDTH_OPENFDE in EGLConsumer.cpp): the producer's crop width,
+ * i.e. the picture's real width, for a buffer whose allocation is wider than
+ * the image. A software codec aligns its output allocation to 128 pixels
+ * (C2SoftHevcDec::ensureDecoderState fetches ALIGN128(width)), so a 1088-wide
+ * stream arrives in a 1152-wide buffer with a 1088-wide crop on the queue.
+ *
+ * It is stripped before the attribute list reaches the vendor driver. */
+constexpr EGLAttrib kYuvCropWidthAttrib = 0x3FDE;
+
+}  // namespace
 
 namespace egl {
 
@@ -80,11 +92,18 @@ AndroidBufferImage::AndroidBufferImage(Display *dpy, EglProxyPtr proxy,
     auto hardware_buffer = ANativeWindowBuffer_getHardwareBuffer(native_buffer);
     AHardwareBuffer_release(hardware_buffer);
   });
+  for (const EGLAttrib *attr = attrib_list; attr && attr[0] != EGL_NONE;
+       attr += 2) {
+    if (attr[0] == kYuvCropWidthAttrib && attr[1] > 0) {
+      crop_width_ = static_cast<int32_t>(attr[1]);
+    }
+  }
   attribs_ = misc::DupAttributes(attrib_list);
 
   // JM9100 not support EGL_IMAGE_PRESERVED_KHR attribute.
   std::map<EGLAttrib, EGLAttrib> kExcludeAttributes{
       {EGL_IMAGE_PRESERVED_KHR, EGL_DONT_CARE},
+      {kYuvCropWidthAttrib, EGL_DONT_CARE},
   };
   misc::CheckAndFilterSpecialAttributes(attribs_, kExcludeAttributes);
 }
@@ -114,7 +133,7 @@ EGLImage AndroidBufferImage::CreateImage() {
                                                 EGL_LINUX_DMA_BUF_EXT, nullptr,
                                                 attribs.data());
       egl_image_ == EGL_NO_IMAGE) {
-    auto str = misc::StringifyAttributes(attribs_.data());
+    auto str = misc::StringifyAttributes(attribs.data());
     ALOGE("eglCreateImage failed, attributs : %s",
           str.empty() ? "NONE" : str.c_str());
   }
@@ -155,8 +174,14 @@ EGLBoolean AndroidBufferImage::FillAttribs(
   }
   u_gralloc_get_buffer_color_info(gralloc, &buffer_handle, &buffer_color_info);
 
+  EGLAttrib egl_width = native_buffer->width;
+  if (buffer_basic_info.num_planes > 1 && crop_width_ > 0 &&
+      crop_width_ < native_buffer->width) {
+    egl_width = crop_width_;
+  }
+
   attribs[atti++] = EGL_WIDTH;
-  attribs[atti++] = native_buffer->width;
+  attribs[atti++] = egl_width;
   attribs[atti++] = EGL_HEIGHT;
   attribs[atti++] = native_buffer->height;
   attribs[atti++] = EGL_LINUX_DRM_FOURCC_EXT;
