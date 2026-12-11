@@ -85,12 +85,30 @@ static bool gralloc_need_sync(struct gralloc_handle_t *gbm_handle);
  * there is no cross-thread context stealing -- the root cause of the earlier
  * "FBO incomplete" when both ran at once. */
 static std::mutex g_blit_mtx;
-/* One-time context init guard. Kept separate from g_blit_mtx so callers can
- * take g_blit_mtx around their own GL ops without re-entering it (deadlock). */
-static std::once_flag g_blit_once;
+/* Display bring-up guard. Kept separate from g_blit_mtx so callers can take
+ * g_blit_mtx around their own GL ops without re-entering it (deadlock).
+ * Ordering is always g_blit_mtx -> g_blit_init_mtx, never the other way. */
+static std::mutex g_blit_init_mtx;
+/* True only when the EGLDisplay AND its config are actually usable.
+ * g_blit_dpy being a non-NULL handle proves nothing: eglGetDisplay() returns a
+ * handle even when eglInitialize() then fails, and every later
+ * eglCreateImage() on such a handle returns EGL_NOT_INITIALIZED (0x3001) for
+ * the rest of the process' life. The old code keyed "ready" off
+ * (dpy != EGL_NO_DISPLAY) and ran the bring-up under std::call_once, so one
+ * unlucky first attempt left the process permanently unable to upload any
+ * CPU-written buffer -- the 24x24 cursor stayed transparent and simply never
+ * appeared. */
+static bool g_blit_ready = false;
 
 typedef EGLBoolean (EGLAPIENTRY *PFNEGLDESTROYIMAGEKHRPROC)(EGLDisplay, EGLImageKHR);
+typedef EGLint (*PFNEGLGETERRORHOSTPROC)(void);
 static PFNEGLGETPROCADDRESSPROC g_blit_getproc = nullptr;
+/* Resolved from the SAME libEGL.so.1 we do all the work with, so
+ * eglGetError() describes our own failure instead of whatever the bionic
+ * libEGL this library links against happened to record last. */
+static PFNEGLCREATEIMAGEPROC g_blit_createimage = nullptr;
+static PFNEGLDESTROYIMAGEKHRPROC g_blit_destroyimage = nullptr;
+static PFNEGLGETERRORHOSTPROC g_blit_geterror = nullptr;
 
 static void *g_blit_egl = NULL;
 static EGLDisplay g_blit_dpy = EGL_NO_DISPLAY;
@@ -583,50 +601,89 @@ static void gbm_unmap(struct gbm_bo *bo)
 
 static void blit_init_impl()
 {
-	g_blit_egl = dlopen(kEglLibName, RTLD_NOW | RTLD_LOCAL);
+	g_blit_ready = false;
+	g_blit_cfg = NULL;
+
 	if (!g_blit_egl) {
-		ALOGE("sync_blit: dlopen %s failed: %s", kEglLibName, dlerror());
-		return;
+		g_blit_egl = dlopen(kEglLibName, RTLD_NOW | RTLD_LOCAL);
+		if (!g_blit_egl) {
+			ALOGE("sync_blit: dlopen %s failed: %s", kEglLibName, dlerror());
+			return;
+		}
 	}
-	g_blit_getproc = (PFNEGLGETPROCADDRESSPROC)dlsym(g_blit_egl, "eglGetProcAddress");
 	if (!g_blit_getproc) {
-		ALOGE("sync_blit: dlsym eglGetProcAddress failed: %s", dlerror());
-		return;
+		g_blit_getproc = (PFNEGLGETPROCADDRESSPROC)dlsym(g_blit_egl, "eglGetProcAddress");
+		if (!g_blit_getproc) {
+			ALOGE("sync_blit: dlsym eglGetProcAddress failed: %s", dlerror());
+			return;
+		}
 	}
 	auto eglGetDisplay = (EGLDisplay (*)(EGLNativeDisplayType))dlsym(g_blit_egl, "eglGetDisplay");
 	auto eglInitialize = (EGLBoolean (*)(EGLDisplay, EGLint *, EGLint *))dlsym(g_blit_egl, "eglInitialize");
 	auto eglChooseConfig = (EGLBoolean (*)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *))dlsym(g_blit_egl, "eglChooseConfig");
 	g_blit_createctx = (EGLContext (*)(EGLDisplay, EGLConfig, EGLContext, const EGLint *))dlsym(g_blit_egl, "eglCreateContext");
 	auto eglMakeCurrent = (EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext))dlsym(g_blit_egl, "eglMakeCurrent");
-	if (!eglGetDisplay || !eglInitialize || !eglChooseConfig || !g_blit_createctx || !eglMakeCurrent) {
-		ALOGE("sync_blit: missing EGL symbols %d-%d-%d-%d-%d",
-			 !eglGetDisplay, !eglInitialize, !eglChooseConfig, !g_blit_createctx, !eglMakeCurrent);
+	g_blit_createimage = (PFNEGLCREATEIMAGEPROC)dlsym(g_blit_egl, "eglCreateImage");
+	g_blit_destroyimage = (PFNEGLDESTROYIMAGEKHRPROC)dlsym(g_blit_egl, "eglDestroyImage");
+	g_blit_geterror = (PFNEGLGETERRORHOSTPROC)dlsym(g_blit_egl, "eglGetError");
+	if (!eglGetDisplay || !eglInitialize || !eglChooseConfig || !g_blit_createctx ||
+	    !eglMakeCurrent || !g_blit_createimage || !g_blit_destroyimage) {
+		ALOGE("sync_blit: missing EGL symbols getdisplay-%d init-%d cfg-%d ctx-%d "
+		      "current-%d createimg-%d destroyimg-%d",
+		      !eglGetDisplay, !eglInitialize, !eglChooseConfig, !g_blit_createctx,
+		      !eglMakeCurrent, !g_blit_createimage, !g_blit_destroyimage);
 		return;
 	}
 	g_blit_makecurrent = eglMakeCurrent;
-	g_blit_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	if (g_blit_dpy == EGL_NO_DISPLAY) {
-		ALOGE("sync_blit: eglGetDisplay failed");
-		return;
+		g_blit_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+		if (g_blit_dpy == EGL_NO_DISPLAY) {
+			ALOGE("sync_blit: eglGetDisplay failed (err=0x%x)",
+			      g_blit_geterror ? g_blit_geterror() : 0);
+			return;
+		}
 	}
 	if (!eglInitialize(g_blit_dpy, NULL, NULL)) {
-		ALOGE("sync_blit: eglInitialize failed");
+		ALOGE("sync_blit: eglInitialize failed (dpy=%p, err=0x%x)",
+		      g_blit_dpy, g_blit_geterror ? g_blit_geterror() : 0);
+		g_blit_dpy = EGL_NO_DISPLAY;
 		return;
 	}
 	EGLint cfg_attr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
 	                      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE };
 	EGLint ncfg = 0;
 	if (!eglChooseConfig(g_blit_dpy, cfg_attr, &g_blit_cfg, 1, &ncfg) || ncfg < 1) {
-		ALOGE("sync_blit: eglChooseConfig failed");
+		ALOGE("sync_blit: eglChooseConfig failed (err=0x%x)",
+		      g_blit_geterror ? g_blit_geterror() : 0);
 		return;
 	}
+	g_blit_ready = true;
 	ALOGD("sync_blit: surfaceless nvidia EGL display ready");
 }
 
 static bool blit_ensure_context()
 {
-	std::call_once(g_blit_once, blit_init_impl);
-	return g_blit_dpy != EGL_NO_DISPLAY;
+	std::lock_guard<std::mutex> lk(g_blit_init_mtx);
+	if (g_blit_ready)
+		return true;
+	blit_init_impl();
+	return g_blit_ready;
+}
+
+static bool blit_recover_display()
+{
+	std::lock_guard<std::mutex> lk(g_blit_init_mtx);
+
+	/* Contexts cached per thread were created on the dead display; they cannot
+	 * be used again. They are intentionally not eglDestroyContext()ed (a
+	 * context may be current on another thread, destroying it there is
+	 * illegal) -- heal is throttled to once a second so the leak stays tiny
+	 * and the process recovers instead of losing the cursor for good. */
+	g_thread_blits.clear();
+	g_blit_dpy = EGL_NO_DISPLAY;
+	blit_init_impl();
+
+	return g_blit_ready;
 }
 
 /* Ensure THIS thread has its OWN surfaceless EGL context, current on the
@@ -666,6 +723,60 @@ static EGLContext ensure_thread_context(void)
 	return ctx;
 }
 
+static EGLImageKHR bo_to_eglimage(struct gbm_bo *bo, EGLint *out_err)
+{
+	if (out_err)
+		*out_err = EGL_SUCCESS;
+	if (!g_blit_createimage || g_blit_dpy == EGL_NO_DISPLAY)
+		return EGL_NO_IMAGE_KHR;
+
+	int fd = gbm_bo_get_fd(bo);
+	if (fd < 0) {
+		if (out_err)
+			*out_err = EGL_BAD_ALLOC;
+		return EGL_NO_IMAGE_KHR;
+	}
+
+	uint64_t mod = gbm_bo_get_modifier(bo);
+	EGLAttrib attrs[] = {
+		EGL_WIDTH, (EGLAttrib)gbm_bo_get_width(bo),
+		EGL_HEIGHT, (EGLAttrib)gbm_bo_get_height(bo),
+		EGL_LINUX_DRM_FOURCC_EXT, (EGLAttrib)gbm_bo_get_format(bo),
+		EGL_DMA_BUF_PLANE0_FD_EXT, (EGLAttrib)fd,
+		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+		EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLAttrib)gbm_bo_get_stride(bo),
+		EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLAttrib)(mod & 0xFFFFFFFF),
+		EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLAttrib)(mod >> 32),
+		EGL_NONE,
+	};
+
+	EGLImageKHR img = g_blit_createimage(g_blit_dpy, EGL_NO_CONTEXT,
+	                                     EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+	if (img == EGL_NO_IMAGE_KHR && out_err)
+		*out_err = g_blit_geterror ? g_blit_geterror() : 0;
+	return img;
+}
+
+static EGLImageKHR bo_to_eglimage_retry(struct gbm_bo *bo, const char *tag,
+                                        EGLint *out_err)
+{
+	EGLint err = EGL_SUCCESS;
+	EGLImageKHR img = bo_to_eglimage(bo, &err);
+
+	if (img == EGL_NO_IMAGE_KHR &&
+	    (err == EGL_NOT_INITIALIZED || err == EGL_BAD_DISPLAY) &&
+	    blit_recover_display()) {
+		ALOGW("%s: retrying eglCreateImage after display re-init (%ux%u)",
+		      tag, gbm_bo_get_width(bo), gbm_bo_get_height(bo));
+		if (ensure_thread_context() != EGL_NO_CONTEXT)
+			img = bo_to_eglimage(bo, &err);
+	}
+
+	if (out_err)
+		*out_err = err;
+	return img;
+}
+
 static void sync_cpu_to_gpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
                              uint32_t src_pitch, uint32_t valid_w,
                              uint32_t valid_h, int hal_format)
@@ -687,8 +798,7 @@ static void sync_cpu_to_gpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	}
 	(void)ctx;
 
-	auto eglCreateImage = (PFNEGLCREATEIMAGEPROC)dlsym(g_blit_egl, "eglCreateImage");
-	auto eglDestroyImage = (PFNEGLDESTROYIMAGEPROC)dlsym(g_blit_egl, "eglDestroyImage");
+	auto eglDestroyImage = g_blit_destroyimage;
 	auto glEGLImageTargetTexture2DOES = (void (*)(GLenum, GLeglImageOES))g_blit_getproc("glEGLImageTargetTexture2DOES");
 	auto glTexImage2D = (void (*)(GLenum, GLint, GLint, GLsizei, GLsizei,
 	                              GLint, GLenum, GLenum, const void *))g_blit_getproc("glTexImage2D");
@@ -705,7 +815,7 @@ static void sync_cpu_to_gpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	                                   GLint, GLint, GLbitfield, GLenum))g_blit_getproc("glBlitFramebuffer");
 	auto glFinish = (void (*)(void))g_blit_getproc("glFinish");
 	auto glGetError = (GLenum (*)(void))g_blit_getproc("glGetError");
-	if (!eglCreateImage || !eglDestroyImage || !glEGLImageTargetTexture2DOES ||
+	if (!eglDestroyImage || !glEGLImageTargetTexture2DOES ||
 	    !glTexImage2D || !glTexParameteri || !glGenTextures || !glBindTexture ||
 	    !glDeleteTextures || !glGenFramebuffers || !glBindFramebuffer ||
 	    !glFramebufferTexture2D || !glCheckFramebufferStatus ||
@@ -722,26 +832,6 @@ static void sync_cpu_to_gpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 		if (_e != GL_NO_ERROR)                                         \
 			ALOGE("sync_cpu_to %s: glerr=0x%x", tag, _e);              \
 	} while (0)
-
-	auto make_image = [&](struct gbm_bo *bo) -> EGLImageKHR {
-		int fd = gbm_bo_get_fd(bo);
-		int w = gbm_bo_get_width(bo), h = gbm_bo_get_height(bo);
-		int stride = gbm_bo_get_stride(bo);
-		uint64_t mod = gbm_bo_get_modifier(bo);
-		uint32_t fourcc = gbm_bo_get_format(bo);
-		EGLAttrib attrs[] = {
-			EGL_WIDTH, w,
-			EGL_HEIGHT, h,
-			EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLAttrib>(fourcc),
-			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
-			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-			EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
-			EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, static_cast<EGLAttrib>(mod & 0xFFFFFFFF),
-			EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, static_cast<EGLAttrib>(mod >> 32),
-			EGL_NONE,
-		};
-		return eglCreateImage(g_blit_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-	};
 
 	uint32_t w = valid_w, h = valid_h;
 
@@ -798,9 +888,13 @@ static void sync_cpu_to_gpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	if (!supported)
 		return;
 
-	EGLImageKHR dst_img = make_image(gpu_bo);
+	EGLint egl_err = EGL_SUCCESS;
+	EGLImageKHR dst_img = bo_to_eglimage_retry(gpu_bo, "sync_cpu_to", &egl_err);
 	if (dst_img == EGL_NO_IMAGE_KHR) {
-		ALOGE("sync_cpu_to: eglCreateImage(dst) failed");
+		ALOGE("sync_cpu_to: eglCreateImage(dst) failed, %ux%u fmt=%d mod=0x%llx "
+		      "dpy=%p, eglErr=0x%x%s", w, h, hal_format,
+		      (unsigned long long)gbm_bo_get_modifier(gpu_bo), g_blit_dpy, egl_err,
+		      egl_err == EGL_NOT_INITIALIZED ? " (EGL_NOT_INITIALIZED)" : "");
 		return;
 	}
 
@@ -883,8 +977,7 @@ static void sync_gpu_to_cpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 		return;
 	}
 
-	auto eglCreateImage = (PFNEGLCREATEIMAGEPROC)dlsym(g_blit_egl, "eglCreateImage");
-	auto eglDestroyImage = (PFNEGLDESTROYIMAGEPROC)dlsym(g_blit_egl, "eglDestroyImage");
+	auto eglDestroyImage = g_blit_destroyimage;
 	auto glEGLImageTargetTexture2DOES = (void (*)(GLenum, GLeglImageOES))g_blit_getproc("glEGLImageTargetTexture2DOES");
 	auto glGenTextures = (void (*)(GLsizei, GLuint *))g_blit_getproc("glGenTextures");
 	auto glBindTexture = (void (*)(GLenum, GLuint))g_blit_getproc("glBindTexture");
@@ -898,12 +991,12 @@ static void sync_gpu_to_cpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	auto glPixelStorei = (void (*)(GLenum, GLint))g_blit_getproc("glPixelStorei");
 	auto glFinish = (void (*)(void))g_blit_getproc("glFinish");
 	auto glGetError = (GLenum (*)(void))g_blit_getproc("glGetError");
-	if (!eglCreateImage || !glEGLImageTargetTexture2DOES || !glGenTextures ||
+	if (!eglDestroyImage || !glEGLImageTargetTexture2DOES || !glGenTextures ||
 	    !glBindTexture || !glDeleteTextures || !glGenFramebuffers ||
 	    !glBindFramebuffer || !glFramebufferTexture2D || !glCheckFramebufferStatus ||
 	    !glDeleteFramebuffers || !glReadPixels || !glPixelStorei) {
 		ALOGE("sync_gpu_to: missing GL symbols for GPU->CPU readback %d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d",
-			!eglCreateImage, !glEGLImageTargetTexture2DOES, !glGenTextures,
+			!eglDestroyImage, !glEGLImageTargetTexture2DOES, !glGenTextures,
 			!glBindTexture, !glDeleteTextures, !glGenFramebuffers,
 			!glBindFramebuffer, !glFramebufferTexture2D, !glCheckFramebufferStatus,
 			!glDeleteFramebuffers, !glReadPixels, !glPixelStorei);
@@ -911,10 +1004,7 @@ static void sync_gpu_to_cpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	}
 
 	int w = gbm_bo_get_width(gpu_bo), h = gbm_bo_get_height(gpu_bo);
-	int fd = gbm_bo_get_fd(gpu_bo);
-	int stride = gbm_bo_get_stride(gpu_bo);
 	uint64_t mod = gbm_bo_get_modifier(gpu_bo);
-	uint32_t fourcc = gbm_bo_get_format(gpu_bo);
 
 	struct bo_data_t *bo_data = gbm_bo_data(gpu_bo);
 	if (!bo_data) {
@@ -945,21 +1035,12 @@ static void sync_gpu_to_cpu(struct gbm_bo *gpu_bo, void *cpu_ptr,
 	EGLImageKHR img = EGL_NO_IMAGE_KHR;
 	GLuint tex = 0, fbo = 0;
 	{
-		EGLAttrib attrs[] = {
-			EGL_WIDTH, w,
-			EGL_HEIGHT, h,
-			EGL_LINUX_DRM_FOURCC_EXT, (EGLAttrib)fourcc,
-			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
-			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-			EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
-			EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLAttrib)(mod & 0xFFFFFFFF),
-			EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLAttrib)(mod >> 32),
-			EGL_NONE,
-		};
-		img = eglCreateImage(g_blit_dpy, EGL_NO_CONTEXT,
-		                     EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+		EGLint egl_err = EGL_SUCCESS;
+		img = bo_to_eglimage_retry(gpu_bo, "sync_gpu_to", &egl_err);
 		if (img == EGL_NO_IMAGE_KHR) {
-			ALOGE("sync_gpu_to: eglCreateImage(src tiled) failed");
+			ALOGE("sync_gpu_to: eglCreateImage(src tiled) failed, %dx%d "
+			      "mod=0x%llx dpy=%p, eglErr=0x%x", w, h,
+			      (unsigned long long)mod, g_blit_dpy, egl_err);
 			return;
 		}
 		glGenTextures(1, &tex);
